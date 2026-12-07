@@ -5,10 +5,10 @@
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -22,7 +22,7 @@ const AD_VERSION: u32 = 0x0002_0000;
 const AD_RESOURCE: u32 = 2;
 const AD_FINDERINFO: u32 = 9;
 
-// ---------- 共通ユーティリティ ----------
+// ---------- 汎用ユーティリティ ----------
 
 fn crc32(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
@@ -87,6 +87,135 @@ fn dos_from_unix(unix: u64) -> (u16, u16) {
     (time, date)
 }
 
+/// UNIX時刻をローカル壁時計（年, 月, 日, 時, 分, 秒）に変換します。
+/// DOS日時はローカル時刻で記録する決まりなので、実物のZIPに合わせるために使います。
+#[cfg(windows)]
+fn local_wall(unix: u64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemTimeFields {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTimeFields) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const SystemTimeFields,
+            utc: *const SystemTimeFields,
+            local: *mut SystemTimeFields,
+        ) -> i32;
+    }
+    let ticks = (unix + 11_644_473_600) * 10_000_000;
+    let ft = FileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let mut utc = SystemTimeFields {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    if unsafe { FileTimeToSystemTime(&ft, &mut utc) } == 0 {
+        return None;
+    }
+    let mut local = utc;
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+        return None;
+    }
+    Some((
+        local.year as i64,
+        local.month as u32,
+        local.day as u32,
+        local.hour as u32,
+        local.minute as u32,
+        local.second as u32,
+    ))
+}
+
+#[cfg(unix)]
+fn local_wall(unix: u64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: i64,
+        tm_zone: *const u8,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    let t = unix as i64;
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    let r = unsafe { localtime_r(&t, &mut tm) };
+    if r.is_null() {
+        return None;
+    }
+    Some((
+        tm.tm_year as i64 + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    ))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_wall(_unix: u64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    None
+}
+
+/// ローカル時刻でDOS日時を組み立てます。変換できない場合はUTCにフォールバックします。
+fn dos_local_from_unix(unix: u64) -> (u16, u16) {
+    match local_wall(unix) {
+        Some((y, mo, d, h, mi, s)) => {
+            let y = y.clamp(1980, 2107);
+            let date = (((y - 1980) as u16) << 9)
+                | ((mo.clamp(1, 12) as u16) << 5)
+                | d.clamp(1, 31) as u16;
+            let time =
+                ((h.min(23) as u16) << 11) | ((mi.min(59) as u16) << 5) | (s.min(59) / 2) as u16;
+            (time, date)
+        }
+        None => dos_from_unix(unix),
+    }
+}
+
 fn unix_from_dos(time: u16, date: u16) -> u64 {
     let y = 1980 + ((date >> 9) & 0x7F) as i64;
     let mo = ((date >> 5) & 0x0F) as u32;
@@ -135,7 +264,7 @@ fn positionals(args: &[String]) -> Vec<String> {
 
 fn usage() -> String {
     "使い方:\n\
-     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--deterministic] [--no-macosx]\n\
+     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--level N] [--deterministic] [--no-macosx]\n\
      \x20 maczip inspect <入力.zip>\n\
      \x20 maczip list <入力.zip>\n\
      \x20 maczip extract <入力.zip> [-d <出力先>] [--merge|--raw]\n\
@@ -151,26 +280,67 @@ struct EntryOut {
     is_dir: bool,
     mode: u32,
     mtime_unix: u64,
+    atime_unix: u64,
+    uid: u32,
+    gid: u32,
 }
 
 struct WriteOpts {
     store: bool,
     deterministic: bool,
+    level: u32,
 }
 
-fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+fn deflate(data: &[u8], level: u32) -> Vec<u8> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level.min(9)));
     enc.write_all(data).expect("deflate書き込み");
     enc.finish().expect("deflate完了")
 }
 
-fn extra_ut(mtime: u64) -> Vec<u8> {
-    let mut v = Vec::with_capacity(9);
-    v.extend_from_slice(&0x5455u16.to_le_bytes()); // UT
-    v.extend_from_slice(&5u16.to_le_bytes());
-    v.push(1); // mtime のみ
+/// Info-ZIP形式のUX拡張フィールド（ID 0x5855）: atime, mtime, uid, gid。
+/// 実物のZIP（sample.zip）で確認した形式に揃えています。
+fn extra_ux(atime: u64, mtime: u64, uid: u32, gid: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16);
+    v.extend_from_slice(&0x5855u16.to_le_bytes()); // "UX"
+    v.extend_from_slice(&12u16.to_le_bytes());
+    v.extend_from_slice(&(atime as u32).to_le_bytes());
+    v.extend_from_slice(&(mtime as u32).to_le_bytes());
+    v.extend_from_slice(&(uid as u16).to_le_bytes());
+    v.extend_from_slice(&(gid as u16).to_le_bytes());
+    v
+}
+
+/// 中央ディレクトリ側のUXフィールドは atime/mtime の8バイトのみです（実物で確認）。
+fn extra_ux_central(atime: u64, mtime: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(12);
+    v.extend_from_slice(&0x5855u16.to_le_bytes());
+    v.extend_from_slice(&8u16.to_le_bytes());
+    v.extend_from_slice(&(atime as u32).to_le_bytes());
     v.extend_from_slice(&(mtime as u32).to_le_bytes());
     v
+}
+
+fn entry_times(e: &EntryOut, deterministic: bool) -> (u64, u64, u32, u32) {
+    if deterministic {
+        (FIXED_UNIX, FIXED_UNIX, 0, 0)
+    } else {
+        (e.atime_unix, e.mtime_unix, e.uid, e.gid)
+    }
+}
+
+fn parse_level(args: &[String]) -> Res<u32> {
+    match opt_value(args, &["--level"]) {
+        Some(s) => {
+            let v: u32 = s
+                .parse()
+                .map_err(|_| format!("--level の値が不正です: {s}"))?;
+            if v > 9 {
+                return Err(format!("--level は0から9の範囲です: {v}"));
+            }
+            Ok(v)
+        }
+        None => Ok(6),
+    }
 }
 
 fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
@@ -181,6 +351,7 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
         comp_size: u32,
         local_offset: u64,
         flags: u16,
+        version_needed: u16,
         dos_time: u16,
         dos_date: u16,
     }
@@ -188,41 +359,58 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
     let mut centrals: Vec<Central> = Vec::new();
 
     for (idx, e) in entries.iter().enumerate() {
-        let mtime = if opts.deterministic {
-            FIXED_UNIX
-        } else {
-            e.mtime_unix
-        };
+        let (atime, mtime, uid, gid) = entry_times(e, opts.deterministic);
         let (method, stored): (u16, Vec<u8>) = if opts.store || e.is_dir || e.data.is_empty() {
             (0, e.data.clone())
         } else {
-            (8, deflate(&e.data))
+            (8, deflate(&e.data, opts.level))
         };
         let crc = crc32(&e.data);
-        let flags: u16 = if e.name.bytes().any(|b| b >= 0x80) {
-            0x800
+        // 実物に倣い、圧縮エントリはデータディスクリプタ付き（フラグbit3）で書きます。
+        let use_descriptor = method == 8;
+        let mut flags: u16 = 0;
+        if use_descriptor {
+            flags |= 0x0008;
+        }
+        if e.name.bytes().any(|b| b >= 0x80) {
+            flags |= 0x800;
+        }
+        let version_needed: u16 = if method == 8 { 20 } else { 10 };
+        let (dos_time, dos_date) = if opts.deterministic {
+            dos_from_unix(FIXED_UNIX)
         } else {
-            0
+            dos_local_from_unix(mtime)
         };
-        let (dos_time, dos_date) = dos_from_unix(mtime);
-        let extra = extra_ut(mtime);
+        let extra = extra_ux(atime, mtime, uid, gid);
         let name_bytes = e.name.as_bytes();
         let local_offset = out.len() as u64;
 
         out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // バージョン（下限）
+        out.extend_from_slice(&version_needed.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&dos_time.to_le_bytes());
         out.extend_from_slice(&dos_date.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        if use_descriptor {
+            out.extend_from_slice(&0u32.to_le_bytes()); // CRCは後続のディスクリプタへ
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        }
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(&extra);
         out.extend_from_slice(&stored);
+        if use_descriptor {
+            out.extend_from_slice(&0x0807_4B50u32.to_le_bytes()); // PK\x07\x08
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        }
 
         centrals.push(Central {
             entry: idx,
@@ -231,6 +419,7 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
             comp_size: stored.len() as u32,
             local_offset,
             flags,
+            version_needed,
             dos_time,
             dos_date,
         });
@@ -239,16 +428,13 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
     let cd_start = out.len() as u64;
     for c in &centrals {
         let e = &entries[c.entry];
-        let mtime = if opts.deterministic {
-            FIXED_UNIX
-        } else {
-            e.mtime_unix
-        };
-        let extra = extra_ut(mtime);
-        let ext_attr: u32 = (e.mode << 16) | if e.is_dir { 0x10 } else { 0 };
+        let (atime, mtime, _, _) = entry_times(e, opts.deterministic);
+        let extra = extra_ux_central(atime, mtime);
+        // 実物の外部属性は下位16ビットが 0x4000 になっています。
+        let ext_attr: u32 = (e.mode << 16) | 0x4000;
         out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        out.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // version made by: Unix
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&((3u16 << 8) | 21).to_le_bytes()); // version made by: Unix、21は実物準拠
+        out.extend_from_slice(&c.version_needed.to_le_bytes());
         out.extend_from_slice(&c.flags.to_le_bytes());
         out.extend_from_slice(&c.method.to_le_bytes());
         out.extend_from_slice(&c.dos_time.to_le_bytes());
@@ -290,20 +476,51 @@ struct EntryIn {
     uncomp_size: usize,
     local_offset: usize,
     ext_attr: u32,
+    #[allow(dead_code)]
     dos_time: u16,
+    #[allow(dead_code)]
     dos_date: u16,
+    atime_unix: u64,
+    mtime_unix: u64,
+    uid: u32,
+    gid: u32,
+}
+
+/// UX拡張フィールド（0x5855）を取り出します: (atime, mtime, uid, gid)
+fn parse_ux_extra(extra: &[u8]) -> Option<(u64, u64, u32, u32)> {
+    let mut i = 0;
+    while i + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[i], extra[i + 1]]);
+        let size = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        let body = extra.get(i + 4..i + 4 + size)?;
+        if tag == 0x5855 && body.len() >= 8 {
+            let le32 = |o: usize| {
+                u32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]) as u64
+            };
+            let le16 = |o: usize| {
+                if body.len() >= o + 2 {
+                    u16::from_le_bytes([body[o], body[o + 1]]) as u32
+                } else {
+                    0
+                }
+            };
+            return Some((le32(0), le32(4), le16(8), le16(10)));
+        }
+        i += 4 + size;
+    }
+    None
 }
 
 fn rd16(b: &[u8], off: usize) -> Res<u16> {
     b.get(off..off + 2)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| "ZIPが途中で切れています".to_string())
+        .ok_or_else(|| "zipが途中で切れています".to_string())
 }
 
 fn rd32(b: &[u8], off: usize) -> Res<u32> {
     b.get(off..off + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "ZIPが途中で切れています".to_string())
+        .ok_or_else(|| "zipが途中で切れています".to_string())
 }
 
 fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
@@ -313,10 +530,10 @@ fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
     let eocd = (start..zip.len().saturating_sub(21))
         .rev()
         .find(|&i| zip.get(i..i + 4) == Some(&sig[..]))
-        .ok_or_else(|| "ZIPの終了レコードが見つかりません".to_string())?;
+        .ok_or_else(|| "zipの終了レコードが見つかりません".to_string())?;
     let count = rd16(zip, eocd + 10)? as usize;
     if count == 0xFFFF {
-        return Err("ZIP64形式には未対応です".to_string());
+        return Err("zip64形式には未対応です".to_string());
     }
     let mut off = rd32(zip, eocd + 16)? as usize;
     let mut entries = Vec::with_capacity(count);
@@ -330,17 +547,41 @@ fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
         let name_start = off + 46;
         let name = zip
             .get(name_start..name_start + name_len)
-            .ok_or_else(|| "ZIPが途中で切れています".to_string())?;
+            .ok_or_else(|| "zipが途中で切れています".to_string())?;
+        let extra_start = name_start + name_len;
+        let extra = zip.get(extra_start..extra_start + extra_len).unwrap_or(&[]);
+        let dos_time = rd16(zip, off + 12)?;
+        let dos_date = rd16(zip, off + 14)?;
+        let (atime_unix, mtime_unix, mut uid, mut gid) = match parse_ux_extra(extra) {
+            Some((a, m, u, g)) => (a, m, u, g),
+            None => (0, unix_from_dos(dos_time, dos_date), 0, 0),
+        };
+        let local_offset = rd32(zip, off + 42)? as usize;
+        // 実物のZIPでは中央側のUXにuid/gidが無いため（8バイト）、ローカル側（12バイト）から補います。
+        if uid == 0 && gid == 0 {
+            if let (Ok(ln), Ok(le)) = (rd16(zip, local_offset + 26), rd16(zip, local_offset + 28)) {
+                let ls = local_offset + 30 + ln as usize;
+                if let Some((_, _, lu, lg)) = zip.get(ls..ls + le as usize).and_then(parse_ux_extra)
+                {
+                    uid = lu;
+                    gid = lg;
+                }
+            }
+        }
         entries.push(EntryIn {
             name: String::from_utf8_lossy(name).into_owned(),
             method: rd16(zip, off + 10)?,
             crc: rd32(zip, off + 16)?,
             comp_size: rd32(zip, off + 20)? as usize,
             uncomp_size: rd32(zip, off + 24)? as usize,
-            local_offset: rd32(zip, off + 42)? as usize,
+            local_offset,
             ext_attr: rd32(zip, off + 38)?,
-            dos_time: rd16(zip, off + 12)?,
-            dos_date: rd16(zip, off + 14)?,
+            dos_time,
+            dos_date,
+            atime_unix,
+            mtime_unix,
+            uid,
+            gid,
         });
         off = name_start + name_len + extra_len + comment_len;
     }
@@ -387,7 +628,13 @@ fn read_zip(path: &Path) -> Res<(Vec<u8>, Vec<EntryIn>)> {
 
 struct AdEntry {
     id: u32,
+    offset: usize,
     data: Vec<u8>,
+}
+
+struct MacXattr {
+    name: String,
+    value: Vec<u8>,
 }
 
 fn ad_parse(data: &[u8]) -> Res<Vec<AdEntry>> {
@@ -413,6 +660,7 @@ fn ad_parse(data: &[u8]) -> Res<Vec<AdEntry>> {
             .ok_or_else(|| "AppleDoubleのエントリ範囲が切れています".to_string())?;
         out.push(AdEntry {
             id,
+            offset: off,
             data: slice.to_vec(),
         });
     }
@@ -423,7 +671,8 @@ fn ad_build(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&AD_MAGIC.to_be_bytes());
     out.extend_from_slice(&AD_VERSION.to_be_bytes());
-    out.extend_from_slice(&[0u8; 16]);
+    // 実物のAppleDoubleは予約領域に "Mac OS X" の文字列が入っています。
+    out.extend_from_slice(b"Mac OS X\x20\x20\x20\x20\x20\x20\x20\x20");
     out.extend_from_slice(&(parts.len() as u16).to_be_bytes());
     let mut offset = 26 + parts.len() * 12;
     for (id, data) in parts {
@@ -441,6 +690,100 @@ fn ad_build(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
 /// FinderInfo（エントリID 9、32バイト）。Windows上では実データが読めないためゼロ埋めを生成します。
 fn finder_info() -> Vec<u8> {
     vec![0u8; 32]
+}
+
+/// FinderInfoエントリ末尾の "ATTR" ブロックを取り出します。
+/// 実物（sample.zip の `._sample`）のバイト列から逆算したレイアウトです。
+/// ATTR位置から: 署名4、予約4、総サイズ4、データ開始位置4、データ長4、予約12、件数4、
+/// 以降は（データ位置4, データ長4, 名前長3, 名前+NUL）の繰り返しで、データ本体はファイル末尾側にあります。
+fn parse_mac_xattrs(ad_data: &[u8], finder: &AdEntry) -> Vec<MacXattr> {
+    let body = &finder.data;
+    if body.len() < 34 + 36 || body[32] != 0 || body[33] != 0 || &body[34..38] != b"ATTR" {
+        return Vec::new();
+    }
+    let be32_at = |base: &[u8], o: usize| -> Option<u32> {
+        base.get(o..o + 4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let attr = finder.offset + 34;
+    let Some(count) = be32_at(ad_data, attr + 32) else {
+        return Vec::new();
+    };
+    if count > 1024 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = attr + 36;
+    for _ in 0..count {
+        let (Some(value_off), Some(value_len)) = (be32_at(ad_data, pos), be32_at(ad_data, pos + 4))
+        else {
+            break;
+        };
+        let Some(nb) = ad_data.get(pos + 8..pos + 11) else {
+            break;
+        };
+        let name_len = ((nb[0] as usize) << 16) | ((nb[1] as usize) << 8) | nb[2] as usize;
+        let name_start = pos + 11;
+        let Some(name_bytes) = ad_data.get(name_start..name_start + name_len) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(name_bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        let Some(value) = ad_data.get(value_off as usize..value_off as usize + value_len as usize)
+        else {
+            break;
+        };
+        out.push(MacXattr {
+            name,
+            value: value.to_vec(),
+        });
+        pos = name_start + name_len;
+    }
+    out
+}
+
+/// FinderInfo、拡張属性、リソースフォークからAppleDoubleファイル一式を組み立てます。
+fn build_sidecar(resource: &[u8], xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut finder_data = finder_info();
+    if !xattrs.is_empty() {
+        // エントリはID 9、ID 2の2件なので、ID 9のデータ開始位置は50になります。
+        let entry9_offset = 50usize;
+        let desc_len: usize = xattrs.iter().map(|(n, _)| 11 + n.len() + 1).sum();
+        let values_len: usize = xattrs.iter().map(|(_, v)| v.len()).sum();
+        let attr_len = 36 + desc_len + values_len;
+        let entry9_len = 34 + attr_len;
+        let total = entry9_offset + entry9_len + resource.len();
+        let data_off = entry9_offset + 34 + 36 + desc_len;
+
+        finder_data.extend_from_slice(&[0u8, 0]);
+        finder_data.extend_from_slice(b"ATTR");
+        finder_data.extend_from_slice(&0u32.to_be_bytes());
+        finder_data.extend_from_slice(&(total as u32).to_be_bytes());
+        finder_data.extend_from_slice(&(data_off as u32).to_be_bytes());
+        finder_data.extend_from_slice(&(values_len as u32).to_be_bytes());
+        finder_data.extend_from_slice(&[0u8; 12]);
+        finder_data.extend_from_slice(&(xattrs.len() as u32).to_be_bytes());
+        let mut off = data_off;
+        for (name, value) in xattrs {
+            finder_data.extend_from_slice(&(off as u32).to_be_bytes());
+            finder_data.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            // 名前長は3バイトのビッグエンディアンです（実物のバイト列から確認）。
+            finder_data.extend_from_slice(&((name.len() + 1) as u32).to_be_bytes()[1..]);
+            off += value.len();
+        }
+        for (name, _) in xattrs {
+            finder_data.extend_from_slice(name.as_bytes());
+            finder_data.push(0);
+        }
+        for (_, value) in xattrs {
+            finder_data.extend_from_slice(value);
+        }
+    }
+    ad_build(&[
+        (AD_FINDERINFO, finder_data),
+        (AD_RESOURCE, resource.to_vec()),
+    ])
 }
 
 fn ad_entry_name(id: u32) -> &'static str {
@@ -462,11 +805,11 @@ fn finder_flag_names(flags: u16) -> Vec<&'static str> {
     const BITS: [(u16, &str); 11] = [
         (0x0001, "デスクトップ上"),
         (0x000E, "カラーラベル"),
-        (0x0040, "共有アプリ"),
+        (0x0040, "共有アプリケーション"),
         (0x0080, "INITなし"),
         (0x0100, "初期化済み"),
         (0x0400, "カスタムアイコン"),
-        (0x0800, "定型ファイル"),
+        (0x0800, "ステーショナリー"),
         (0x1000, "名前変更不可"),
         (0x2000, "バンドルあり"),
         (0x4000, "不可視"),
@@ -534,6 +877,22 @@ struct Node {
     is_symlink: bool,
     mode: u32,
     mtime_unix: u64,
+    atime_unix: u64,
+    uid: u32,
+    gid: u32,
+}
+
+fn uid_gid_of(md: &fs::Metadata) -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.uid(), md.gid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        (0, 0)
+    }
 }
 
 fn mode_of(md: &fs::Metadata, is_dir: bool, is_symlink: bool) -> u32 {
@@ -576,12 +935,15 @@ fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Pat
         .map_err(|e| format!("{}を読めません: {e}", source.display()))?;
     let is_symlink = md.file_type().is_symlink();
     let is_dir = md.is_dir() && !is_symlink;
-    let mtime_unix = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let to_unix = |t: io::Result<SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    let mtime_unix = to_unix(md.modified());
+    let atime_unix = to_unix(md.accessed());
+    let (uid, gid) = uid_gid_of(&md);
     nodes.push(Node {
         zip_name: zip_name.to_string(),
         source: source.to_path_buf(),
@@ -589,6 +951,9 @@ fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Pat
         is_symlink,
         mode: mode_of(&md, is_dir, is_symlink),
         mtime_unix,
+        atime_unix,
+        uid,
+        gid,
     });
     if is_dir {
         let mut children: Vec<PathBuf> = fs::read_dir(source)
@@ -615,6 +980,77 @@ fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Pat
 fn read_rsrc_ads(path: &Path) -> Option<Vec<u8>> {
     let ads = format!("{}:rsrc", path.display());
     fs::read(&ads).ok().filter(|v| !v.is_empty())
+}
+
+/// WindowsでNTFS代替データストリームを列挙します。
+/// 展開時に拡張属性として書き出したストリームを、再作成時に読み戻すために使います。
+#[cfg(windows)]
+fn read_named_ads(path: &Path) -> Vec<(String, Vec<u8>)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Win32FindStreamData {
+        stream_size: i64,
+        stream_name: [u16; 260],
+    }
+    extern "system" {
+        fn FindFirstStreamW(
+            name: *const u16,
+            level: i32,
+            data: *mut Win32FindStreamData,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+        fn FindNextStreamW(handle: *mut std::ffi::c_void, data: *mut Win32FindStreamData) -> i32;
+        fn FindClose(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    let wide: Vec<u16> = OsStr::encode_wide(path.as_os_str())
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = Win32FindStreamData {
+        stream_size: 0,
+        stream_name: [0; 260],
+    };
+    let find_handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0) };
+    if find_handle.is_null() || find_handle as isize == -1 {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let len = data.stream_name.iter().position(|&c| c == 0).unwrap_or(260);
+        let name = String::from_utf16_lossy(&data.stream_name[..len]);
+        names.push(name);
+        if unsafe { FindNextStreamW(find_handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindClose(find_handle);
+    }
+    let mut out = Vec::new();
+    for raw_name in names {
+        // FindFirstStreamW の返す名前は ":com.apple.provenance:$DATA" のような
+        // 完全修飾形式なので、前後の修飾を取り除いてストリーム名だけにします。
+        let name = raw_name
+            .strip_suffix(":$DATA")
+            .unwrap_or(&raw_name)
+            .trim_start_matches(':')
+            .to_string();
+        if name == "$DATA" || name == "rsrc" || name.is_empty() {
+            continue;
+        }
+        let ads_path = format!("{}:{name}", path.display());
+        if let Ok(value) = fs::read(&ads_path) {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn read_named_ads(_path: &Path) -> Vec<(String, Vec<u8>)> {
+    Vec::new()
 }
 
 fn cmd_create(args: &[String]) -> Res<()> {
@@ -665,30 +1101,61 @@ fn cmd_create(args: &[String]) -> Res<()> {
             is_dir: n.is_dir,
             mode: n.mode,
             mtime_unix: n.mtime_unix,
+            atime_unix: n.atime_unix,
+            uid: n.uid,
+            gid: n.gid,
         });
     }
     if !no_macosx {
-        for n in &nodes {
-            let mut parts: Vec<(u32, Vec<u8>)> = vec![(AD_FINDERINFO, finder_info())];
-            if !n.is_dir {
-                if let Some(rsrc) = read_rsrc_ads(&n.source) {
-                    parts.push((AD_RESOURCE, rsrc));
+        // 実物に倣い、サイドカーは通常ファイルにのみ付けます（フォルダには付けません）。
+        // `__MACOSX` 自体と中間フォルダのエントリも実物同様に明示的に書きます。
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut macosx_dirs: Vec<EntryOut> = Vec::new();
+        let mut seen_dirs: Vec<String> = Vec::new();
+        let mut sidecars: Vec<EntryOut> = Vec::new();
+        for n in nodes.iter().filter(|n| !n.is_dir && !n.is_symlink) {
+            let sc_name = sidecar_name(&n.zip_name);
+            let parts: Vec<&str> = sc_name.split('/').collect();
+            for i in 1..parts.len() {
+                let dir = format!("{}/", parts[..i].join("/"));
+                if !seen_dirs.contains(&dir) {
+                    seen_dirs.push(dir.clone());
+                    macosx_dirs.push(EntryOut {
+                        name: dir,
+                        data: Vec::new(),
+                        is_dir: true,
+                        mode: 0o40775,
+                        mtime_unix: now_unix,
+                        atime_unix: now_unix,
+                        uid: 0,
+                        gid: 0,
+                    });
                 }
             }
-            let ad = ad_build(&parts);
-            entries.push(EntryOut {
-                name: sidecar_name(&n.zip_name),
-                data: ad,
+            let resource = read_rsrc_ads(&n.source).unwrap_or_default();
+            let xattrs = read_named_ads(&n.source);
+            sidecars.push(EntryOut {
+                name: sc_name,
+                data: build_sidecar(&resource, &xattrs),
                 is_dir: false,
                 mode: 0o100644,
                 mtime_unix: n.mtime_unix,
+                atime_unix: n.atime_unix,
+                uid: n.uid,
+                gid: n.gid,
             });
         }
+        entries.extend(macosx_dirs);
+        entries.extend(sidecars);
     }
 
     let opts = WriteOpts {
         store: has_flag(args, &["--store"]),
         deterministic: has_flag(args, &["--deterministic"]),
+        level: parse_level(args)?,
     };
     write_zip(out_path, &entries, &opts)?;
     println!("{output}を作成しました（{}エントリ）", entries.len());
@@ -721,6 +1188,23 @@ fn cmd_inspect(args: &[String]) -> Res<()> {
                                     ostype_str(&p.data[4..8]),
                                     if names.is_empty() { String::new() } else { format!("（{}）", names.join("、")) }
                                 );
+                                for x in parse_mac_xattrs(&data, p) {
+                                    if x.value.len() <= 64 {
+                                        let hex: String =
+                                            x.value.iter().map(|b| format!("{b:02x}")).collect();
+                                        println!(
+                                            "    拡張属性: {} = {}バイト ({hex})",
+                                            x.name,
+                                            x.value.len()
+                                        );
+                                    } else {
+                                        println!(
+                                            "    拡張属性: {} = {}バイト",
+                                            x.name,
+                                            x.value.len()
+                                        );
+                                    }
+                                }
                             }
                             AD_RESOURCE => println!("    リソースフォーク: {}バイト", p.data.len()),
                             id => println!(
@@ -777,6 +1261,28 @@ fn safe_join(dest: &Path, zip_name: &str) -> Res<PathBuf> {
     Ok(out)
 }
 
+fn preserve_times(path: &Path, atime: u64, mtime: u64) {
+    if atime == 0 && mtime == 0 {
+        return;
+    }
+    // ディレクトリは書き込みオープンできないことがあるため、読み取りオープンも試します。
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| fs::OpenOptions::new().read(true).open(path));
+    let Ok(file) = file else {
+        return;
+    };
+    let mut times = fs::FileTimes::new();
+    if mtime > 0 {
+        times = times.set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
+    }
+    if atime > 0 {
+        times = times.set_accessed(UNIX_EPOCH + Duration::from_secs(atime));
+    }
+    let _ = file.set_times(times);
+}
+
 fn cmd_extract(args: &[String]) -> Res<()> {
     let pos = positionals(args);
     let input = pos.first().ok_or_else(|| usage())?;
@@ -784,6 +1290,7 @@ fn cmd_extract(args: &[String]) -> Res<()> {
     let raw = has_flag(args, &["--raw"]);
     let (zip, entries) = read_zip(Path::new(input))?;
     let mut written = 0usize;
+    let mut dir_times: Vec<(PathBuf, u64, u64)> = Vec::new();
     // マージ用のサイドカーを先に集めておきます（順序は問いません）
     let mut pending: Vec<(&EntryIn, String, Vec<u8>)> = Vec::new();
     for e in &entries {
@@ -791,6 +1298,9 @@ fn cmd_extract(args: &[String]) -> Res<()> {
             if let Some(target) = appledouble_target(&e.name) {
                 pending.push((e, target, entry_data(&zip, e)?));
                 continue;
+            }
+            if e.name.starts_with("__MACOSX/") {
+                continue; // サイドカー用ディレクトリエントリはマージ時に書き出しません
             }
         } else if is_appledouble(&e.name) {
             // --raw ではそのまま通常ファイルとして書き出します
@@ -801,19 +1311,36 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         {
             fs::create_dir_all(&out_path)
                 .map_err(|err| format!("{}を作成できません: {err}", out_path.display()))?;
+            dir_times.push((out_path.clone(), e.atime_unix, e.mtime_unix));
         } else {
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             fs::write(&out_path, &data)
                 .map_err(|err| format!("{}を書き出せません: {err}", out_path.display()))?;
+            preserve_times(&out_path, e.atime_unix, e.mtime_unix);
             written += 1;
         }
     }
     if !raw {
-        for (_, target, ad) in &pending {
+        for (entry, target, ad) in &pending {
             if let Ok(parts) = ad_parse(ad) {
                 for p in &parts {
+                    if p.id == AD_FINDERINFO {
+                        #[cfg(windows)]
+                        for x in parse_mac_xattrs(ad, p) {
+                            if !x.name.contains(':') && !x.name.contains('/') {
+                                if let Ok(out_path) = safe_join(&dest, target) {
+                                    let ads = format!("{}:{}", out_path.display(), x.name);
+                                    let _ = fs::write(&ads, &x.value);
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = parse_mac_xattrs(ad, p);
+                        }
+                    }
                     if p.id == AD_RESOURCE && !p.data.is_empty() {
                         #[cfg(windows)]
                         {
@@ -828,6 +1355,10 @@ fn cmd_extract(args: &[String]) -> Res<()> {
                     }
                 }
             }
+            // 代替データストリームへの書き出しで時刻が更新されるため、最後に再適用します。
+            if let Ok(out_path) = safe_join(&dest, target) {
+                preserve_times(&out_path, entry.atime_unix, entry.mtime_unix);
+            }
         }
         println!(
             "{}件のファイルを展開しました（サイドカー{}件をマージ）",
@@ -836,6 +1367,11 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         );
     } else {
         println!("{written}件のエントリをそのまま展開しました");
+    }
+    // ディレクトリの時刻は中身を作り終えてから、深い階層順に適用します。
+    dir_times.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
+    for (path, atime, mtime) in &dir_times {
+        preserve_times(path, *atime, *mtime);
     }
     Ok(())
 }
@@ -858,7 +1394,10 @@ fn cmd_clean(args: &[String]) -> Res<()> {
             .rsplit('/')
             .next()
             .unwrap_or("");
-        if is_appledouble(&e.name) || (remove_ds_store && base == ".DS_Store") {
+        if is_appledouble(&e.name)
+            || e.name.starts_with("__MACOSX/")
+            || (remove_ds_store && base == ".DS_Store")
+        {
             removed += 1;
             continue;
         }
@@ -879,12 +1418,16 @@ fn cmd_clean(args: &[String]) -> Res<()> {
             data,
             is_dir,
             mode,
-            mtime_unix: unix_from_dos(e.dos_time, e.dos_date),
+            mtime_unix: e.mtime_unix,
+            atime_unix: e.atime_unix,
+            uid: e.uid,
+            gid: e.gid,
         });
     }
     let opts = WriteOpts {
         store: has_flag(args, &["--store"]),
         deterministic: has_flag(args, &["--deterministic"]),
+        level: parse_level(args)?,
     };
     write_zip(Path::new(&output), &out_entries, &opts)?;
     println!("{output}を作成しました（{}件を除去）", removed);
@@ -912,5 +1455,54 @@ fn main() {
     if let Err(e) = result {
         eprintln!("エラー: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// sample.zip に含まれていた実物の `._sample`（163バイト）。
+    const REAL_BUN_SIDECAR_HEX: &str = "00051607000200004d6163204f5320582020202020202020000200000009000000320000007100000002000000a300000000000000000000000000000000000000000000000000000000000000000000000000004154545200000000000000a3000000980000000b00000000000000000000000000000001000000980000000b000015636f6d2e6170706c652e70726f76656e616e636500010200fa7475fba7e17331";
+
+    #[test]
+    fn real_sidecar_xattr_is_parsed() {
+        let ad = from_hex(REAL_BUN_SIDECAR_HEX);
+        assert_eq!(ad.len(), 163);
+        assert_eq!(&ad[8..24], b"Mac OS X        ");
+        let parts = ad_parse(&ad).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].id, AD_FINDERINFO);
+        assert_eq!(parts[0].data.len(), 113);
+        assert_eq!(parts[1].id, AD_RESOURCE);
+        assert_eq!(parts[1].data.len(), 0);
+
+        let xattrs = parse_mac_xattrs(&ad, &parts[0]);
+        assert_eq!(xattrs.len(), 1);
+        assert_eq!(xattrs[0].name, "com.apple.provenance");
+        assert_eq!(xattrs[0].value, from_hex("010200fa7475fba7e17331"));
+    }
+
+    #[test]
+    fn ux_extra_central_and_local_shapes() {
+        // ローカル側は12バイト（atime, mtime, uid, gid）、中央側は8バイト（atime, mtimeのみ）
+        let local = extra_ux(111, 222, 502, 20);
+        assert_eq!(parse_ux_extra(&local), Some((111, 222, 502, 20)));
+        let central = extra_ux_central(111, 222);
+        assert_eq!(parse_ux_extra(&central), Some((111, 222, 0, 0)));
+    }
+
+    #[test]
+    fn build_sidecar_reconstructs_real_bytes() {
+        let value = from_hex("010200fa7475fba7e17331");
+        let built = build_sidecar(&[], &[("com.apple.provenance".to_string(), value)]);
+        assert_eq!(built, from_hex(REAL_BUN_SIDECAR_HEX));
     }
 }
