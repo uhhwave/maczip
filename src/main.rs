@@ -339,7 +339,8 @@ fn parse_level(args: &[String]) -> Res<u32> {
             }
             Ok(v)
         }
-        None => Ok(6),
+        // 実物のツールはレベル9で書くため、既定も9に揃えます。
+        None => Ok(9),
     }
 }
 
@@ -754,7 +755,7 @@ fn parse_mac_xattrs(ad_data: &[u8], finder: &AdEntry) -> Vec<MacXattr> {
     out
 }
 
-/// FinderInfo、拡張属性、リソースフォークまたはらAppleDoubleファイル一式を組み立てます。
+/// FinderInfo、拡張属性、リソースフォークからAppleDoubleファイル一式を組み立てます。
 fn build_sidecar(resource: &[u8], xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut finder_data = finder_info();
     if !xattrs.is_empty() {
@@ -1133,7 +1134,7 @@ fn cmd_create(args: &[String]) -> Res<()> {
             gid: n.gid,
         });
         // 実物に倣い、サイドカーは対象ファイルの直後に置きます（足りない `__MACOSX`
-        // のディレクトリエントリはその直前に書きます）。付与条件は、リソースフォークまたは
+        // のディレクトリエントリはその直前に書きます）。付与条件は、リソースフォークか
         // 拡張属性を持つファイルのみです。`--macosx-all` で全ファイルに付けられます。
         if no_macosx || n.is_dir || n.is_symlink {
             continue;
