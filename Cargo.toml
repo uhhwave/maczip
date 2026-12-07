@@ -1,0 +1,17 @@
+[package]
+name = "maczip"
+version = "0.1.0"
+edition = "2021"
+description = "macOSのZIP形式（AppleDouble）をバイト単位で再現するRust製アーカイバ"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "maczip"
+path = "src/main.rs"
+
+[dependencies]
+# 圧縮はこれだけ。実物のZIPはstock zlibのレベル9で書かれているため、C版zlibを使います。
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+
+[profile.release]
+opt-level = 2
