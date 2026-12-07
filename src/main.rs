@@ -264,7 +264,7 @@ fn positionals(args: &[String]) -> Vec<String> {
 
 fn usage() -> String {
     "使い方:\n\
-     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--level N] [--deterministic] [--no-macosx]\n\
+     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--level N] [--deterministic] [--no-macosx] [--macosx-all]\n\
      \x20 maczip inspect <入力.zip>\n\
      \x20 maczip list <入力.zip>\n\
      \x20 maczip extract <入力.zip> [-d <出力先>] [--merge|--raw]\n\
@@ -360,11 +360,14 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
 
     for (idx, e) in entries.iter().enumerate() {
         let (atime, mtime, uid, gid) = entry_times(e, opts.deterministic);
-        let (method, stored): (u16, Vec<u8>) = if opts.store || e.is_dir || e.data.is_empty() {
-            (0, e.data.clone())
-        } else {
-            (8, deflate(&e.data, opts.level))
-        };
+        // シンボリックリンクは実物同様、格納のみで拡張フィールドも付けません。
+        let is_link = e.mode & 0o170000 == 0o120000;
+        let (method, stored): (u16, Vec<u8>) =
+            if opts.store || e.is_dir || e.data.is_empty() || is_link {
+                (0, e.data.clone())
+            } else {
+                (8, deflate(&e.data, opts.level))
+            };
         let crc = crc32(&e.data);
         // 実物に倣い、圧縮エントリはデータディスクリプタ付き（フラグbit3）で書きます。
         let use_descriptor = method == 8;
@@ -381,7 +384,11 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
         } else {
             dos_local_from_unix(mtime)
         };
-        let extra = extra_ux(atime, mtime, uid, gid);
+        let extra = if is_link {
+            Vec::new()
+        } else {
+            extra_ux(atime, mtime, uid, gid)
+        };
         let name_bytes = e.name.as_bytes();
         let local_offset = out.len() as u64;
 
@@ -429,7 +436,11 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
     for c in &centrals {
         let e = &entries[c.entry];
         let (atime, mtime, _, _) = entry_times(e, opts.deterministic);
-        let extra = extra_ux_central(atime, mtime);
+        let extra = if e.mode & 0o170000 == 0o120000 {
+            Vec::new()
+        } else {
+            extra_ux_central(atime, mtime)
+        };
         // 実物の外部属性は下位16ビットが 0x4000 になっています。
         let ext_attr: u32 = (e.mode << 16) | 0x4000;
         out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
@@ -743,11 +754,11 @@ fn parse_mac_xattrs(ad_data: &[u8], finder: &AdEntry) -> Vec<MacXattr> {
     out
 }
 
-/// FinderInfo、拡張属性、リソースフォークからAppleDoubleファイル一式を組み立てます。
+/// FinderInfo、拡張属性、リソースフォークまたはらAppleDoubleファイル一式を組み立てます。
 fn build_sidecar(resource: &[u8], xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut finder_data = finder_info();
     if !xattrs.is_empty() {
-        // エントリはID 9、ID 2の2件なので、ID 9のデータ開始位置は50になります。
+        // エントリはID9、ID2の2件なので、ID9のデータ開始位置は50になります。
         let entry9_offset = 50usize;
         let desc_len: usize = xattrs.iter().map(|(n, _)| 11 + n.len() + 1).sum();
         let values_len: usize = xattrs.iter().map(|(_, v)| v.len()).sum();
@@ -805,11 +816,11 @@ fn finder_flag_names(flags: u16) -> Vec<&'static str> {
     const BITS: [(u16, &str); 11] = [
         (0x0001, "デスクトップ上"),
         (0x000E, "カラーラベル"),
-        (0x0040, "共有アプリケーション"),
+        (0x0040, "共有アプリ"),
         (0x0080, "INITなし"),
         (0x0100, "初期化済み"),
         (0x0400, "カスタムアイコン"),
-        (0x0800, "ステーショナリー"),
+        (0x0800, "定型ファイル"),
         (0x1000, "名前変更不可"),
         (0x2000, "バンドルあり"),
         (0x4000, "不可視"),
@@ -930,7 +941,13 @@ fn identity_for_skip(p: &Path) -> PathBuf {
     }
 }
 
-fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Path) -> Res<()> {
+fn collect_into(
+    source: &Path,
+    zip_name: &str,
+    nodes: &mut Vec<Node>,
+    skip: &Path,
+    sort_children: bool,
+) -> Res<()> {
     let md = fs::symlink_metadata(source)
         .map_err(|e| format!("{}を読めません: {e}", source.display()))?;
     let is_symlink = md.file_type().is_symlink();
@@ -960,7 +977,10 @@ fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Pat
             .map_err(|e| format!("{}を開けません: {e}", source.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
-        children.sort_by_key(|p| p.file_name().map(|s| s.to_os_string()));
+        // 実物はOSの読み出し順で走査します。決定的モードのときだけソートして再現性を優先します。
+        if sort_children {
+            children.sort_by_key(|p| p.file_name().map(|s| s.to_os_string()));
+        }
         for child in children {
             if identity_for_skip(&child) == *skip {
                 continue; // 出力先自身は取り込まない
@@ -970,7 +990,7 @@ fn collect_into(source: &Path, zip_name: &str, nodes: &mut Vec<Node>, skip: &Pat
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let child_zip = format!("{}/{fname}", zip_name.trim_end_matches('/'));
-            collect_into(&child, &child_zip, nodes, skip)?;
+            collect_into(&child, &child_zip, nodes, skip, sort_children)?;
         }
     }
     Ok(())
@@ -1074,12 +1094,19 @@ fn cmd_create(args: &[String]) -> Res<()> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "入力の名前を取得できません".to_string())?;
 
+    let deterministic = has_flag(args, &["--deterministic"]);
     let skip = identity_for_skip(out_path);
     let mut nodes = Vec::new();
-    collect_into(in_path, &root_name, &mut nodes, &skip)?;
+    collect_into(in_path, &root_name, &mut nodes, &skip, deterministic)?;
     let no_macosx = has_flag(args, &["--no-macosx"]);
+    let macosx_all = has_flag(args, &["--macosx-all"]);
 
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut entries: Vec<EntryOut> = Vec::new();
+    let mut seen_dirs: Vec<String> = Vec::new();
     for n in &nodes {
         let zip_name = if n.is_dir {
             format!("{}/", n.zip_name.trim_end_matches('/'))
@@ -1105,56 +1132,50 @@ fn cmd_create(args: &[String]) -> Res<()> {
             uid: n.uid,
             gid: n.gid,
         });
-    }
-    if !no_macosx {
-        // 実物に倣い、サイドカーは通常ファイルにのみ付けます（フォルダには付けません）。
-        // `__MACOSX` 自体と中間フォルダのエントリも実物同様に明示的に書きます。
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut macosx_dirs: Vec<EntryOut> = Vec::new();
-        let mut seen_dirs: Vec<String> = Vec::new();
-        let mut sidecars: Vec<EntryOut> = Vec::new();
-        for n in nodes.iter().filter(|n| !n.is_dir && !n.is_symlink) {
-            let sc_name = sidecar_name(&n.zip_name);
-            let parts: Vec<&str> = sc_name.split('/').collect();
-            for i in 1..parts.len() {
-                let dir = format!("{}/", parts[..i].join("/"));
-                if !seen_dirs.contains(&dir) {
-                    seen_dirs.push(dir.clone());
-                    macosx_dirs.push(EntryOut {
-                        name: dir,
-                        data: Vec::new(),
-                        is_dir: true,
-                        mode: 0o40775,
-                        mtime_unix: now_unix,
-                        atime_unix: now_unix,
-                        uid: 0,
-                        gid: 0,
-                    });
-                }
-            }
-            let resource = read_rsrc_ads(&n.source).unwrap_or_default();
-            let xattrs = read_named_ads(&n.source);
-            sidecars.push(EntryOut {
-                name: sc_name,
-                data: build_sidecar(&resource, &xattrs),
-                is_dir: false,
-                mode: 0o100644,
-                mtime_unix: n.mtime_unix,
-                atime_unix: n.atime_unix,
-                uid: n.uid,
-                gid: n.gid,
-            });
+        // 実物に倣い、サイドカーは対象ファイルの直後に置きます（足りない `__MACOSX`
+        // のディレクトリエントリはその直前に書きます）。付与条件は、リソースフォークまたは
+        // 拡張属性を持つファイルのみです。`--macosx-all` で全ファイルに付けられます。
+        if no_macosx || n.is_dir || n.is_symlink {
+            continue;
         }
-        entries.extend(macosx_dirs);
-        entries.extend(sidecars);
+        let resource = read_rsrc_ads(&n.source).unwrap_or_default();
+        let xattrs = read_named_ads(&n.source);
+        if !macosx_all && resource.is_empty() && xattrs.is_empty() {
+            continue;
+        }
+        let sc_name = sidecar_name(&n.zip_name);
+        let parts: Vec<&str> = sc_name.split('/').collect();
+        for i in 1..parts.len() {
+            let dir = format!("{}/", parts[..i].join("/"));
+            if !seen_dirs.contains(&dir) {
+                seen_dirs.push(dir.clone());
+                entries.push(EntryOut {
+                    name: dir,
+                    data: Vec::new(),
+                    is_dir: true,
+                    mode: 0o40775,
+                    mtime_unix: now_unix,
+                    atime_unix: now_unix,
+                    uid: 0,
+                    gid: 0,
+                });
+            }
+        }
+        entries.push(EntryOut {
+            name: sc_name,
+            data: build_sidecar(&resource, &xattrs),
+            is_dir: false,
+            mode: 0o100644,
+            mtime_unix: n.mtime_unix,
+            atime_unix: n.atime_unix,
+            uid: n.uid,
+            gid: n.gid,
+        });
     }
 
     let opts = WriteOpts {
         store: has_flag(args, &["--store"]),
-        deterministic: has_flag(args, &["--deterministic"]),
+        deterministic,
         level: parse_level(args)?,
     };
     write_zip(out_path, &entries, &opts)?;
@@ -1291,6 +1312,7 @@ fn cmd_extract(args: &[String]) -> Res<()> {
     let (zip, entries) = read_zip(Path::new(input))?;
     let mut written = 0usize;
     let mut dir_times: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut pending_links: Vec<(String, PathBuf, String)> = Vec::new();
     // マージ用のサイドカーを先に集めておきます（順序は問いません）
     let mut pending: Vec<(&EntryIn, String, Vec<u8>)> = Vec::new();
     for e in &entries {
@@ -1315,6 +1337,16 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         } else {
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
+            }
+            if !raw && (e.ext_attr >> 16) & 0o170000 == 0o120000 {
+                // シンボリックリンクは本体がそろってから作ります（リンク先の判定のため）。
+                pending_links.push((
+                    e.name.clone(),
+                    out_path.clone(),
+                    String::from_utf8_lossy(&data).into_owned(),
+                ));
+                written += 1;
+                continue;
             }
             fs::write(&out_path, &data)
                 .map_err(|err| format!("{}を書き出せません: {err}", out_path.display()))?;
@@ -1367,6 +1399,82 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         );
     } else {
         println!("{written}件のエントリをそのまま展開しました");
+    }
+    if !pending_links.is_empty() {
+        let normalize = |parent: &str, target: &str| -> String {
+            let mut stack: Vec<&str> = Vec::new();
+            for c in parent.split('/').chain(target.split('/')) {
+                match c {
+                    "" | "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    other => stack.push(other),
+                }
+            }
+            stack.join("/")
+        };
+        let all_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        for (zip_name, out_path, target_text) in &pending_links {
+            if let Some(parent) = out_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::symlink_metadata(out_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(out_path);
+            }
+            let parent_zip = zip_name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let mut resolved = normalize(parent_zip, target_text);
+            for _ in 0..40 {
+                let mut substituted = false;
+                for (lname, _, ltarget) in &pending_links {
+                    if resolved == *lname || resolved.starts_with(&format!("{lname}/")) {
+                        let rest = resolved[lname.len()..].trim_start_matches('/');
+                        let lparent = lname.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        let base = normalize(lparent, ltarget);
+                        let combined = if rest.is_empty() {
+                            base
+                        } else {
+                            format!("{base}/{rest}")
+                        };
+                        resolved = normalize("", &combined);
+                        substituted = true;
+                        break;
+                    }
+                }
+                if !substituted {
+                    break;
+                }
+            }
+            let is_dir_target = all_names.iter().any(|n| {
+                n.trim_end_matches('/') == resolved || n.starts_with(&format!("{resolved}/"))
+            });
+            #[allow(unused_variables)]
+            let created = {
+                #[cfg(windows)]
+                {
+                    let target_path = Path::new(target_text);
+                    if is_dir_target {
+                        std::os::windows::fs::symlink_dir(target_path, out_path).is_ok()
+                    } else {
+                        std::os::windows::fs::symlink_file(target_path, out_path).is_ok()
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(target_text, out_path).is_ok()
+                }
+                #[cfg(not(any(windows, unix)))]
+                {
+                    false
+                }
+            };
+            if !created {
+                let _ = fs::write(out_path, target_text.as_bytes());
+            }
+        }
     }
     // ディレクトリの時刻は中身を作り終えてから、深い階層順に適用します。
     dir_times.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
