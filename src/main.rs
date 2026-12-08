@@ -756,8 +756,10 @@ fn parse_mac_xattrs(ad_data: &[u8], finder: &AdEntry) -> Vec<MacXattr> {
 }
 
 /// FinderInfo、拡張属性、リソースフォークからAppleDoubleファイル一式を組み立てます。
-fn build_sidecar(resource: &[u8], xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut finder_data = finder_info();
+fn build_sidecar(finder: &[u8], resource: &[u8], xattrs: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut finder_data = finder.to_vec();
+    finder_data.resize(32, 0);
+    finder_data.truncate(32);
     if !xattrs.is_empty() {
         // エントリはID9、ID2の2件なので、ID9のデータ開始位置は50になります。
         let entry9_offset = 50usize;
@@ -1070,8 +1072,123 @@ fn read_named_ads(path: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn read_named_ads(_path: &Path) -> Vec<(String, Vec<u8>)> {
     Vec::new()
+}
+
+/// プラットフォームごとに拡張属性を読みます（Windowsは代替データストリーム、Unixはxattr）。
+fn read_platform_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        read_named_ads(path)
+    }
+    #[cfg(unix)]
+    {
+        read_unix_xattrs(path)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
+    use std::ffi::c_char;
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn listxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut std::ffi::c_void,
+            size: usize,
+        ) -> isize;
+    }
+    let mut cpath = path.as_os_str().as_bytes().to_vec();
+    cpath.push(0);
+    let size = unsafe { listxattr(cpath.as_ptr() as *const c_char, std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let n = unsafe {
+        listxattr(
+            cpath.as_ptr() as *const c_char,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf.truncate(n as usize);
+    let mut out = Vec::new();
+    for name in buf.split(|&b| b == 0) {
+        if name.is_empty() {
+            continue;
+        }
+        let mut cname = name.to_vec();
+        cname.push(0);
+        let vsize = unsafe {
+            getxattr(
+                cpath.as_ptr() as *const c_char,
+                cname.as_ptr() as *const c_char,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if vsize < 0 {
+            continue;
+        }
+        let mut value = vec![0u8; vsize as usize];
+        let got = unsafe {
+            getxattr(
+                cpath.as_ptr() as *const c_char,
+                cname.as_ptr() as *const c_char,
+                value.as_mut_ptr() as *mut std::ffi::c_void,
+                value.len(),
+            )
+        };
+        if got < 0 {
+            continue;
+        }
+        value.truncate(got as usize);
+        out.push((String::from_utf8_lossy(name).into_owned(), value));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn set_unix_xattr(path: &Path, name: &str, value: &[u8]) {
+    use std::ffi::c_char;
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const std::ffi::c_void,
+            size: usize,
+            options: i32,
+        ) -> i32;
+    }
+    let mut cpath = path.as_os_str().as_bytes().to_vec();
+    cpath.push(0);
+    let mut cname = name.as_bytes().to_vec();
+    cname.push(0);
+    unsafe {
+        setxattr(
+            cpath.as_ptr() as *const c_char,
+            cname.as_ptr() as *const c_char,
+            value.as_ptr() as *const std::ffi::c_void,
+            value.len(),
+            0,
+        );
+    }
 }
 
 fn cmd_create(args: &[String]) -> Res<()> {
@@ -1139,10 +1256,26 @@ fn cmd_create(args: &[String]) -> Res<()> {
         if no_macosx || n.is_dir || n.is_symlink {
             continue;
         }
-        let resource = read_rsrc_ads(&n.source).unwrap_or_default();
-        let xattrs = read_named_ads(&n.source);
+        let mut resource = read_rsrc_ads(&n.source).unwrap_or_default();
+        let mut xattrs = read_platform_xattrs(&n.source);
         if !macosx_all && resource.is_empty() && xattrs.is_empty() {
             continue;
+        }
+        // FinderInfoとリソースフォークは拡張属性リストから外して専用の場所へ戻します。
+        let mut finder = finder_info();
+        if let Some(pos) = xattrs
+            .iter()
+            .position(|(name, _)| name == "com.apple.FinderInfo")
+        {
+            finder = xattrs.remove(pos).1;
+        }
+        if resource.is_empty() {
+            if let Some(pos) = xattrs
+                .iter()
+                .position(|(name, _)| name == "com.apple.ResourceFork")
+            {
+                resource = xattrs.remove(pos).1;
+            }
         }
         let sc_name = sidecar_name(&n.zip_name);
         let parts: Vec<&str> = sc_name.split('/').collect();
@@ -1164,7 +1297,7 @@ fn cmd_create(args: &[String]) -> Res<()> {
         }
         entries.push(EntryOut {
             name: sc_name,
-            data: build_sidecar(&resource, &xattrs),
+            data: build_sidecar(&finder, &resource, &xattrs),
             is_dir: false,
             mode: 0o100644,
             mtime_unix: n.mtime_unix,
@@ -1185,6 +1318,21 @@ fn cmd_create(args: &[String]) -> Res<()> {
 }
 
 // ---------- 確認・一覧 ----------
+
+fn fmt_unix(unix: u64) -> String {
+    if unix == 0 {
+        return "-".to_string();
+    }
+    let days = (unix / 86_400) as i64;
+    let tod = unix % 86_400;
+    let (y, mo, d) = ymd_from_days(days);
+    format!(
+        "{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
 
 fn cmd_inspect(args: &[String]) -> Res<()> {
     let pos = positionals(args);
@@ -1241,6 +1389,25 @@ fn cmd_inspect(args: &[String]) -> Res<()> {
             }
         } else {
             println!("{} ({}バイト)", e.name, e.uncomp_size);
+            let mode = e.ext_attr >> 16;
+            if mode != 0 || e.mtime_unix != 0 {
+                println!(
+                    "    モード=0o{mode:o} uid={} gid={} 更新={} 参照={}",
+                    e.uid,
+                    e.gid,
+                    fmt_unix(e.mtime_unix),
+                    fmt_unix(e.atime_unix)
+                );
+            }
+        }
+    }
+    // 対応する通常ファイルの無いサイドカーを警告します。
+    let all_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    for e in &entries {
+        if let Some(target) = appledouble_target(&e.name) {
+            if !all_names.contains(&target.as_str()) {
+                println!("警告: 対象の無いサイドカーです: {}", e.name);
+            }
         }
     }
     println!("AppleDoubleサイドカー: {ad_count}件");
@@ -1283,8 +1450,91 @@ fn safe_join(dest: &Path, zip_name: &str) -> Res<PathBuf> {
     Ok(out)
 }
 
+/// Windowsでディレクトリの時刻を設定します（通常のファイルを開く方法では設定できません）。
+#[cfg(windows)]
+fn set_file_times_windows_dir(path: &Path, atime: u64, mtime: u64) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const std::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn SetFileTime(
+            handle: *mut std::ffi::c_void,
+            creation: *const FileTime,
+            access: *const FileTime,
+            write: *const FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    fn to_ft(unix: u64) -> FileTime {
+        let ticks = (unix + 11_644_473_600) * 10_000_000;
+        FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        }
+    }
+    let wide: Vec<u16> = OsStr::encode_wide(path.as_os_str())
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0x0000_0100, // FILE_WRITE_ATTRIBUTES
+            0x0000_0007, // FILE_SHARE_READ | WRITE | DELETE
+            std::ptr::null(),
+            3,           // OPEN_EXISTING
+            0x0200_0000, // FILE_FLAG_BACKUP_SEMANTICS
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle as isize == -1 {
+        return false;
+    }
+    let a_ft = to_ft(atime);
+    let m_ft = to_ft(mtime);
+    let a_ptr = if atime > 0 {
+        &a_ft as *const FileTime
+    } else {
+        std::ptr::null()
+    };
+    let m_ptr = if mtime > 0 {
+        &m_ft as *const FileTime
+    } else {
+        std::ptr::null()
+    };
+    let ok = unsafe { SetFileTime(handle, std::ptr::null(), a_ptr, m_ptr) } != 0;
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok
+}
+
+#[cfg(not(windows))]
+fn set_file_times_windows_dir(_path: &Path, _atime: u64, _mtime: u64) -> bool {
+    false
+}
+
 fn preserve_times(path: &Path, atime: u64, mtime: u64) {
     if atime == 0 && mtime == 0 {
+        return;
+    }
+    let is_dir = fs::symlink_metadata(path)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if is_dir && set_file_times_windows_dir(path, atime, mtime) {
         return;
     }
     // ディレクトリは書き込みオープンできないことがあるため、読み取りオープンも試します。
@@ -1312,7 +1562,7 @@ fn cmd_extract(args: &[String]) -> Res<()> {
     let raw = has_flag(args, &["--raw"]);
     let (zip, entries) = read_zip(Path::new(input))?;
     let mut written = 0usize;
-    let mut dir_times: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut dir_times: Vec<(PathBuf, u64, u64, u32)> = Vec::new();
     let mut pending_links: Vec<(String, PathBuf, String)> = Vec::new();
     // マージ用のサイドカーを先に集めておきます（順序は問いません）
     let mut pending: Vec<(&EntryIn, String, Vec<u8>)> = Vec::new();
@@ -1334,7 +1584,12 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         {
             fs::create_dir_all(&out_path)
                 .map_err(|err| format!("{}を作成できません: {err}", out_path.display()))?;
-            dir_times.push((out_path.clone(), e.atime_unix, e.mtime_unix));
+            dir_times.push((
+                out_path.clone(),
+                e.atime_unix,
+                e.mtime_unix,
+                e.ext_attr >> 16,
+            ));
         } else {
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -1352,6 +1607,15 @@ fn cmd_extract(args: &[String]) -> Res<()> {
             fs::write(&out_path, &data)
                 .map_err(|err| format!("{}を書き出せません: {err}", out_path.display()))?;
             preserve_times(&out_path, e.atime_unix, e.mtime_unix);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = e.ext_attr >> 16;
+                if mode != 0 {
+                    let _ =
+                        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o7777));
+                }
+            }
             written += 1;
         }
     }
@@ -1361,15 +1625,40 @@ fn cmd_extract(args: &[String]) -> Res<()> {
                 for p in &parts {
                     if p.id == AD_FINDERINFO {
                         #[cfg(windows)]
-                        for x in parse_mac_xattrs(ad, p) {
-                            if !x.name.contains(':') && !x.name.contains('/') {
+                        {
+                            // 中身のあるFinderInfoだけを代替データストリームとして保存します。
+                            if p.data.len() >= 32 && p.data[..32].iter().any(|b| *b != 0) {
                                 if let Ok(out_path) = safe_join(&dest, target) {
-                                    let ads = format!("{}:{}", out_path.display(), x.name);
-                                    let _ = fs::write(&ads, &x.value);
+                                    let ads =
+                                        format!("{}:com.apple.FinderInfo", out_path.display());
+                                    let _ = fs::write(&ads, &p.data[..32]);
+                                }
+                            }
+                            for x in parse_mac_xattrs(ad, p) {
+                                if !x.name.contains(':') && !x.name.contains('/') {
+                                    if let Ok(out_path) = safe_join(&dest, target) {
+                                        let ads = format!("{}:{}", out_path.display(), x.name);
+                                        let _ = fs::write(&ads, &x.value);
+                                    }
                                 }
                             }
                         }
-                        #[cfg(not(windows))]
+                        #[cfg(unix)]
+                        {
+                            if let Ok(out_path) = safe_join(&dest, target) {
+                                if p.data.len() >= 32 {
+                                    set_unix_xattr(
+                                        &out_path,
+                                        "com.apple.FinderInfo",
+                                        &p.data[..32],
+                                    );
+                                }
+                                for x in parse_mac_xattrs(ad, p) {
+                                    set_unix_xattr(&out_path, &x.name, &x.value);
+                                }
+                            }
+                        }
+                        #[cfg(not(any(windows, unix)))]
                         {
                             let _ = parse_mac_xattrs(ad, p);
                         }
@@ -1381,7 +1670,13 @@ fn cmd_extract(args: &[String]) -> Res<()> {
                             let ads = format!("{}:rsrc", out_path.display());
                             let _ = fs::write(&ads, &p.data);
                         }
-                        #[cfg(not(windows))]
+                        #[cfg(unix)]
+                        {
+                            if let Ok(out_path) = safe_join(&dest, target) {
+                                set_unix_xattr(&out_path, "com.apple.ResourceFork", &p.data);
+                            }
+                        }
+                        #[cfg(not(any(windows, unix)))]
                         {
                             let _ = (target, &p.data);
                         }
@@ -1452,6 +1747,7 @@ fn cmd_extract(args: &[String]) -> Res<()> {
             let is_dir_target = all_names.iter().any(|n| {
                 n.trim_end_matches('/') == resolved || n.starts_with(&format!("{resolved}/"))
             });
+            let _ = is_dir_target;
             #[allow(unused_variables)]
             let created = {
                 #[cfg(windows)]
@@ -1478,9 +1774,15 @@ fn cmd_extract(args: &[String]) -> Res<()> {
         }
     }
     // ディレクトリの時刻は中身を作り終えてから、深い階層順に適用します。
-    dir_times.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
-    for (path, atime, mtime) in &dir_times {
+    dir_times.sort_by_key(|(p, _, _, _)| std::cmp::Reverse(p.components().count()));
+    for (path, atime, mtime, mode) in &dir_times {
+        let _ = mode;
         preserve_times(path, *atime, *mtime);
+        #[cfg(unix)]
+        if *mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777));
+        }
     }
     Ok(())
 }
@@ -1611,7 +1913,11 @@ mod tests {
     #[test]
     fn build_sidecar_reconstructs_real_bytes() {
         let value = from_hex("010200fa7475fba7e17331");
-        let built = build_sidecar(&[], &[("com.apple.provenance".to_string(), value)]);
+        let built = build_sidecar(
+            &[0u8; 32],
+            &[],
+            &[("com.apple.provenance".to_string(), value)],
+        );
         assert_eq!(built, from_hex(REAL_BUN_SIDECAR_HEX));
     }
 }
