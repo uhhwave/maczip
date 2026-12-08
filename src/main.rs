@@ -22,7 +22,7 @@ const AD_VERSION: u32 = 0x0002_0000;
 const AD_RESOURCE: u32 = 2;
 const AD_FINDERINFO: u32 = 9;
 
-// ---------- 汎用ユーティリティ ----------
+// ---------- 共通ユーティリティ ----------
 
 fn crc32(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
@@ -264,7 +264,7 @@ fn positionals(args: &[String]) -> Vec<String> {
 
 fn usage() -> String {
     "使い方:\n\
-     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--level N] [--deterministic] [--no-macosx] [--macosx-all]\n\
+     \x20 maczip create <入力> -o <出力.zip> [--store|--deflate] [--level N] [--deterministic] [--no-macosx] [--macosx-all] [--lf] [--uid N] [--gid N]\n\
      \x20 maczip inspect <入力.zip>\n\
      \x20 maczip list <入力.zip>\n\
      \x20 maczip extract <入力.zip> [-d <出力先>] [--merge|--raw]\n\
@@ -289,6 +289,8 @@ struct WriteOpts {
     store: bool,
     deterministic: bool,
     level: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
 }
 
 fn deflate(data: &[u8], level: u32) -> Vec<u8> {
@@ -298,7 +300,7 @@ fn deflate(data: &[u8], level: u32) -> Vec<u8> {
 }
 
 /// Info-ZIP形式のUX拡張フィールド（ID 0x5855）: atime, mtime, uid, gid。
-/// 実物のZIP（sample.zip）で確認した形式に揃えています。
+/// 実物のZIPサンプルで確認した形式に揃えています。
 fn extra_ux(atime: u64, mtime: u64, uid: u32, gid: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(16);
     v.extend_from_slice(&0x5855u16.to_le_bytes()); // "UX"
@@ -320,12 +322,85 @@ fn extra_ux_central(atime: u64, mtime: u64) -> Vec<u8> {
     v
 }
 
-fn entry_times(e: &EntryOut, deterministic: bool) -> (u64, u64, u32, u32) {
-    if deterministic {
+fn entry_times(e: &EntryOut, opts: &WriteOpts) -> (u64, u64, u32, u32) {
+    let (atime, mtime, uid, gid) = if opts.deterministic {
         (FIXED_UNIX, FIXED_UNIX, 0, 0)
     } else {
         (e.atime_unix, e.mtime_unix, e.uid, e.gid)
+    };
+    (
+        atime,
+        mtime,
+        opts.uid.unwrap_or(uid),
+        opts.gid.unwrap_or(gid),
+    )
+}
+
+fn parse_uid_gid(args: &[String]) -> Res<(Option<u32>, Option<u32>)> {
+    let parse = |flag: &str| -> Res<Option<u32>> {
+        match opt_value(args, &[flag]) {
+            Some(s) => s
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("{flag} の値が不正です: {s}")),
+            None => Ok(None),
+        }
+    };
+    Ok((parse("--uid")?, parse("--gid")?))
+}
+
+/// テキストファイルらしいかを拡張子と中身から判定します（LF変換用）。
+fn is_probably_text(name: &str, data: &[u8]) -> bool {
+    if data.contains(&0) {
+        return false;
     }
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    const BINARY_EXTS: &[&str] = &[
+        "exe", "dll", "so", "dylib", "png", "jpg", "jpeg", "gif", "webp", "zip", "tar", "gz", "xz",
+        "bz2", "zst", "car", "icns", "mp3", "wav", "flac", "mp4", "mov", "pdf", "class", "jar",
+        "wasm", "o", "a", "bin", "dat", "ico", "woff", "woff2", "ttf", "otf",
+    ];
+    if BINARY_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+    const TEXT_EXTS: &[&str] = &[
+        "py", "json", "md", "txt", "sh", "bash", "zsh", "js", "ts", "tsx", "jsx", "rs", "c", "h",
+        "cpp", "hpp", "java", "go", "rb", "pl", "php", "lua", "swift", "kt", "kts", "scala",
+        "yaml", "yml", "toml", "ini", "cfg", "conf", "csv", "tsv", "html", "htm", "css", "xml",
+        "svg", "tex", "bib", "r", "jl", "sql",
+    ];
+    if TEXT_EXTS.contains(&ext.as_str()) {
+        return true;
+    }
+    // 拡張子が未知・無しの場合はUTF-8として読めて制御文字が無ければテキストとみなします。
+    std::str::from_utf8(data).is_ok()
+        && data
+            .iter()
+            .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || b >= 0x20)
+}
+
+/// CRLFと単独のCRをLFに統一します。
+fn normalize_lf(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' {
+            out.push(b'\n');
+            if i + 1 < data.len() && data[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn parse_level(args: &[String]) -> Res<u32> {
@@ -360,7 +435,7 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
     let mut centrals: Vec<Central> = Vec::new();
 
     for (idx, e) in entries.iter().enumerate() {
-        let (atime, mtime, uid, gid) = entry_times(e, opts.deterministic);
+        let (atime, mtime, uid, gid) = entry_times(e, opts);
         // シンボリックリンクは実物同様、格納のみで拡張フィールドも付けません。
         let is_link = e.mode & 0o170000 == 0o120000;
         let (method, stored): (u16, Vec<u8>) =
@@ -436,7 +511,7 @@ fn write_zip(path: &Path, entries: &[EntryOut], opts: &WriteOpts) -> Res<()> {
     let cd_start = out.len() as u64;
     for c in &centrals {
         let e = &entries[c.entry];
-        let (atime, mtime, _, _) = entry_times(e, opts.deterministic);
+        let (atime, mtime, _, _) = entry_times(e, opts);
         let extra = if e.mode & 0o170000 == 0o120000 {
             Vec::new()
         } else {
@@ -526,13 +601,13 @@ fn parse_ux_extra(extra: &[u8]) -> Option<(u64, u64, u32, u32)> {
 fn rd16(b: &[u8], off: usize) -> Res<u16> {
     b.get(off..off + 2)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| "zipが途中で切れています".to_string())
+        .ok_or_else(|| "ZIPが途中で切れています".to_string())
 }
 
 fn rd32(b: &[u8], off: usize) -> Res<u32> {
     b.get(off..off + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "zipが途中で切れています".to_string())
+        .ok_or_else(|| "ZIPが途中で切れています".to_string())
 }
 
 fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
@@ -542,10 +617,10 @@ fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
     let eocd = (start..zip.len().saturating_sub(21))
         .rev()
         .find(|&i| zip.get(i..i + 4) == Some(&sig[..]))
-        .ok_or_else(|| "zipの終了レコードが見つかりません".to_string())?;
+        .ok_or_else(|| "ZIPの終了レコードが見つかりません".to_string())?;
     let count = rd16(zip, eocd + 10)? as usize;
     if count == 0xFFFF {
-        return Err("zip64形式には未対応です".to_string());
+        return Err("ZIP64形式には未対応です".to_string());
     }
     let mut off = rd32(zip, eocd + 16)? as usize;
     let mut entries = Vec::with_capacity(count);
@@ -559,7 +634,7 @@ fn parse_central(zip: &[u8]) -> Res<Vec<EntryIn>> {
         let name_start = off + 46;
         let name = zip
             .get(name_start..name_start + name_len)
-            .ok_or_else(|| "zipが途中で切れています".to_string())?;
+            .ok_or_else(|| "ZIPが途中で切れています".to_string())?;
         let extra_start = name_start + name_len;
         let extra = zip.get(extra_start..extra_start + extra_len).unwrap_or(&[]);
         let dos_time = rd16(zip, off + 12)?;
@@ -699,13 +774,13 @@ fn ad_build(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// FinderInfo（エントリID 9、32バイト）。Windows上では実データが読めないためゼロ埋めを生成します。
+/// FinderInfo（エントリID 9、32バイト）。Windows上では実データが読めないため、既定ではゼロ埋めを生成します。
 fn finder_info() -> Vec<u8> {
     vec![0u8; 32]
 }
 
 /// FinderInfoエントリ末尾の "ATTR" ブロックを取り出します。
-/// 実物（sample.zip の `._sample`）のバイト列から逆算したレイアウトです。
+/// 実物のサイドカーのバイト列から逆算したレイアウトです。
 /// ATTR位置から: 署名4、予約4、総サイズ4、データ開始位置4、データ長4、予約12、件数4、
 /// 以降は（データ位置4, データ長4, 名前長3, 名前+NUL）の繰り返しで、データ本体はファイル末尾側にあります。
 fn parse_mac_xattrs(ad_data: &[u8], finder: &AdEntry) -> Vec<MacXattr> {
@@ -761,7 +836,7 @@ fn build_sidecar(finder: &[u8], resource: &[u8], xattrs: &[(String, Vec<u8>)]) -
     finder_data.resize(32, 0);
     finder_data.truncate(32);
     if !xattrs.is_empty() {
-        // エントリはID9、ID2の2件なので、ID9のデータ開始位置は50になります。
+        // エントリはID 9、ID 2の2件なので、ID 9のデータ開始位置は50になります。
         let entry9_offset = 50usize;
         let desc_len: usize = xattrs.iter().map(|(n, _)| 11 + n.len() + 1).sum();
         let values_len: usize = xattrs.iter().map(|(_, v)| v.len()).sum();
@@ -819,11 +894,11 @@ fn finder_flag_names(flags: u16) -> Vec<&'static str> {
     const BITS: [(u16, &str); 11] = [
         (0x0001, "デスクトップ上"),
         (0x000E, "カラーラベル"),
-        (0x0040, "共有アプリ"),
+        (0x0040, "共有アプリケーション"),
         (0x0080, "INITなし"),
         (0x0100, "初期化済み"),
         (0x0400, "カスタムアイコン"),
-        (0x0800, "定型ファイル"),
+        (0x0800, "ステーショナリー"),
         (0x1000, "名前変更不可"),
         (0x2000, "バンドルあり"),
         (0x4000, "不可視"),
@@ -1223,6 +1298,7 @@ fn cmd_create(args: &[String]) -> Res<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let normalize_lf_flag = has_flag(args, &["--lf", "--normalize-lf"]);
     let mut entries: Vec<EntryOut> = Vec::new();
     let mut seen_dirs: Vec<String> = Vec::new();
     for n in &nodes {
@@ -1231,7 +1307,7 @@ fn cmd_create(args: &[String]) -> Res<()> {
         } else {
             n.zip_name.clone()
         };
-        let data = if n.is_dir {
+        let mut data = if n.is_dir {
             Vec::new()
         } else if n.is_symlink {
             let target = fs::read_link(&n.source)
@@ -1240,6 +1316,9 @@ fn cmd_create(args: &[String]) -> Res<()> {
         } else {
             fs::read(&n.source).map_err(|e| format!("{}を読めません: {e}", n.source.display()))?
         };
+        if normalize_lf_flag && !n.is_dir && !n.is_symlink && is_probably_text(&n.zip_name, &data) {
+            data = normalize_lf(&data);
+        }
         entries.push(EntryOut {
             name: zip_name,
             data,
@@ -1251,7 +1330,7 @@ fn cmd_create(args: &[String]) -> Res<()> {
             gid: n.gid,
         });
         // 実物に倣い、サイドカーは対象ファイルの直後に置きます（足りない `__MACOSX`
-        // のディレクトリエントリはその直前に書きます）。付与条件は、リソースフォークか
+        // のディレクトリエントリはその直前に書きます）。付与条件は、リソースフォークまたは
         // 拡張属性を持つファイルのみです。`--macosx-all` で全ファイルに付けられます。
         if no_macosx || n.is_dir || n.is_symlink {
             continue;
@@ -1307,10 +1386,13 @@ fn cmd_create(args: &[String]) -> Res<()> {
         });
     }
 
+    let (uid_opt, gid_opt) = parse_uid_gid(args)?;
     let opts = WriteOpts {
         store: has_flag(args, &["--store"]),
         deterministic,
         level: parse_level(args)?,
+        uid: uid_opt,
+        gid: gid_opt,
     };
     write_zip(out_path, &entries, &opts)?;
     println!("{output}を作成しました（{}エントリ）", entries.len());
@@ -1835,10 +1917,13 @@ fn cmd_clean(args: &[String]) -> Res<()> {
             gid: e.gid,
         });
     }
+    let (uid_opt, gid_opt) = parse_uid_gid(args)?;
     let opts = WriteOpts {
         store: has_flag(args, &["--store"]),
         deterministic: has_flag(args, &["--deterministic"]),
         level: parse_level(args)?,
+        uid: uid_opt,
+        gid: gid_opt,
     };
     write_zip(Path::new(&output), &out_entries, &opts)?;
     println!("{output}を作成しました（{}件を除去）", removed);
@@ -1880,7 +1965,7 @@ mod tests {
             .collect()
     }
 
-    /// sample.zip に含まれていた実物の `._sample`（163バイト）。
+    /// 実物のZIPに含まれていたサイドカー（163バイト）。
     const REAL_BUN_SIDECAR_HEX: &str = "00051607000200004d6163204f5320582020202020202020000200000009000000320000007100000002000000a300000000000000000000000000000000000000000000000000000000000000000000000000004154545200000000000000a3000000980000000b00000000000000000000000000000001000000980000000b000015636f6d2e6170706c652e70726f76656e616e636500010200fa7475fba7e17331";
 
     #[test]
