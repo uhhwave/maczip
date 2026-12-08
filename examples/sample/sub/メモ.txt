@@ -1,0 +1,1 @@
+__MACOSX の中身は、Finderのタグやリソースフォークなどを入れた AppleDouble ファイルです。
